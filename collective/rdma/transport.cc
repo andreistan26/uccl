@@ -8,8 +8,10 @@
 #include "util_timer.h"
 #include <infiniband/verbs.h>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <utility>
 #include <endian.h>
@@ -296,6 +298,7 @@ inline void RDMAEndpoint::initialize_resources(int total_num_engines) {
   peer_map_.resize(num_devices_);
   peer_map_mu_.resize(num_devices_);
 
+
   for (int i = 0; i < num_devices_; i++) {
     peer_map_mu_[i] = std::make_unique<std::mutex>();
   }
@@ -309,6 +312,13 @@ inline void RDMAEndpoint::initialize_resources(int total_num_engines) {
 
   active_flows_vec_.resize(num_devices_);
   active_flows_spin_.resize(num_devices_);
+
+	int gpu_count;
+	gpuGetDeviceCount(&gpu_count);
+	proxy_states_.resize(gpu_count);
+	for (int i = 0; i < gpu_count; i++) {
+		proxy_states_[i] = std::make_unique<ProxyState>(this, i);
+	}
 
   UCCL_LOG_EP << "Initialized " << total_num_engines << " engines for "
               << num_devices_ << " devices totally, with "
@@ -685,6 +695,74 @@ void UcclRDMAEngine::handle_install_ctx_on_engine(Channel::CtrlMsg& ctrl_work) {
   qp_setup_thread.detach();
 }
 
+int try_bind_listen_socket(int* sock_fd, int base_port,
+                           int max_attempts = 100) {
+  struct sockaddr_in addr;
+  int port = base_port;
+
+  for (int attempt = 0; attempt < max_attempts; ++attempt, ++port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+      perror("socket");
+      return -1;
+    }
+
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+      // The backlog will be silently truncated to the value in
+      // /proc/sys/net/core/somaxconn
+      if (listen(fd, 16384) != 0) {
+        perror("listen");
+        close(fd);
+        return -1;
+      }
+      *sock_fd = fd;
+      return port;
+    }
+    close(fd);
+  }
+  return -1;
+}
+
+static bool proxy_exchange(ProxySetupMsg const& req, uint32_t server_ip,
+                           uint16_t server_port, ProxySetupResp* resp) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return false;
+
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = server_ip;
+  addr.sin_port = htons(server_port);
+
+  int tries = 0;
+  while (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    if (++tries >= 200) {
+			UCCL_LOG_ERROR << "Could not connect to proxy during proxy_exchange";
+      close(fd);
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  int flag = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (void*)&flag, sizeof(int));
+
+  auto ret = send_message(fd, &req, sizeof(req));
+  if (ret != static_cast<int>(sizeof(req))) {
+    close(fd);
+    return false;
+  }
+  ret = receive_message(fd, resp, sizeof(*resp));
+  close(fd);
+  return ret == static_cast<int>(sizeof(*resp)) && resp->status == 0;
+}
+
 RDMAEndpoint::RDMAEndpoint(int num_engines_per_dev)
     : num_engines_per_dev_(num_engines_per_dev),
       stats_thread_([this]() { stats_thread_fn(); }) {
@@ -725,41 +803,212 @@ RDMAEndpoint::RDMAEndpoint(int num_engines_per_dev)
   ib_relaxed_ordering_enabled_ = ncclIbRelaxedOrderingCapable();
   UCCL_LOG_EP << "IB relaxed ordering enabled: "
               << ib_relaxed_ordering_enabled_;
+
+  topology_db_ = std::make_shared<TopologyDb>();
+  {
+    int gpus = 0;
+    GPU_RT_CHECK(gpuGetDeviceCount(&gpus));
+
+		// TODO(andrei): Move to proper place
+		for (int i = 0; i < gpus; i++) {
+			GPU_RT_CHECK(gpuSetDevice(i));
+			for (int j = 0; j < gpus; j++)
+				GPU_RT_CHECK(gpuDeviceEnablePeerAccess(j, 0));
+		}
+
+    std::map<int, int> gpu_to_dev;
+    std::vector<uint32_t> local_ips;
+    std::set<uint32_t> seen_ips;
+    for (int gpu_idx = 0; gpu_idx < gpus; gpu_idx++) {
+      int dev = get_best_dev_idx(gpu_idx);
+      auto* iface = RDMAFactory::get_factory_dev(dev);
+      DCHECK(iface != nullptr);
+      gpu_to_dev.emplace(gpu_idx, dev);
+      auto ip = str_to_ip(iface->local_ip_str.c_str());
+      if (seen_ips.insert(ip).second) local_ips.push_back(ip);
+    }
+
+    bool ok = topology_db_->loadFromFile(local_ips, gpu_to_dev);
+    DCHECK(ok) << "Failed to load topology file";
+  }
+
+  {
+    int proxy_port = topology_db_->getLocalPort();
+    int bound_port =
+        try_bind_listen_socket(&proxy_listen_fd_, proxy_port, 1 /*attempts*/);
+    DCHECK(bound_port > 0) << "Failed to bind proxy thread socket on port "
+                           << proxy_port;
+    proxy_thread_ = std::thread([this]() { proxy_server_fn(); });
+		proxy_thread_.detach();
+  }
 }
 
-int try_bind_listen_socket(int* sock_fd, int base_port,
-                           int max_attempts = 100) {
-  struct sockaddr_in addr;
-  int port = base_port;
+/* runs on each proxy */
+void ProxyState::proxy_forward_fn() {
+	GPU_RT_CHECK(gpuSetDevice(gpu_idx_));
+	while (!proxy_shutdown_.load(std::memory_order_acquire)) {
+		uint32_t db = doorbell_->exchange(0, cuda::memory_order_acquire);
+		if (db == 0) {
+			continue;
+		}
+		{
+			std::lock_guard<std::mutex> lock(ctx_map_mu_);
+			for (auto &[proxy_flow_id, ctx] : proxy_flow_id_to_ctx_) {
+				if (ctx->buffer.state->load(cuda::memory_order_acquire) != ProxyBufferState::FULL)
+					continue;
+				auto req = new struct ucclRequest();
+				ep_->uccl_send_async((UcclFlow *)ctx->conn_id.context, ctx->buffer.mh, ctx->buffer.mh->mr->addr, ctx->cmd->len, req);
+			}
+		}
+	}
+}
 
-  for (int attempt = 0; attempt < max_attempts; ++attempt, ++port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-      perror("socket");
-      return -1;
+ProxyFlow::ProxyFlow(RDMAEndpoint *ep, ProxyFlowID proxy_flow_id) :
+	ep_(ep), proxy_flow_id_(proxy_flow_id) {
+	GPU_RT_CHECK(gpuStreamCreate(&stream_));
+	doorbell_ = new cuda::atomic<uint32_t>();
+}
+
+ProxyState::ProxyState(RDMAEndpoint *ep, int gpu_idx) :
+	proxy_flow_id_to_ctx_(), ep_(ep), gpu_idx_(gpu_idx) {
+	GPU_RT_CHECK(gpuSetDevice(gpu_idx));
+	GPU_RT_CHECK(gpuMallocManaged(&doorbell_, sizeof(*doorbell_)));
+}
+
+ProxyState::~ProxyState() {
+	GPU_RT_CHECK(gpuSetDevice(gpu_idx_));
+	GPU_RT_CHECK(gpuFree(doorbell_));
+}
+
+void RDMAEndpoint::proxy_server_fn() {
+	UCCL_LOG_EP << "Starting proxy server";
+  while (!proxy_shutdown_.load(std::memory_order_acquire)) {
+    sockaddr_in cli_addr = {};
+    socklen_t cli_len = sizeof(cli_addr);
+    int proxy_fd = accept(proxy_listen_fd_, reinterpret_cast<sockaddr*>(&cli_addr),
+               &cli_len);
+    if (proxy_fd < 0) {
+      if (errno == EINTR) continue;
+      if (proxy_shutdown_.load(std::memory_order_acquire)) break;
+      continue;
     }
 
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
-
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
-      // The backlog will be silently truncated to the value in
-      // /proc/sys/net/core/somaxconn
-      if (listen(fd, 16384) != 0) {
-        perror("listen");
-        close(fd);
-        return -1;
-      }
-      *sock_fd = fd;
-      return port;
-    }
-    close(fd);
+		// start a new thread to handle the proxy job, might get many threads at the start
+		auto t = std::thread([this, proxy_fd](){ handle_proxy_request(proxy_fd); });
+		t.detach();
   }
-  return -1;
+}
+
+void RDMAEndpoint::handle_proxy_request(int proxy_fd) {
+  ProxySetupMsg msg = {};
+  ProxySetupResp resp = {};
+  int ret = receive_message(proxy_fd, &msg, sizeof(msg));
+  if (ret != static_cast<int>(sizeof(msg))) {
+    close(proxy_fd);
+    return;
+  }
+
+	int dev = get_best_dev_idx(msg.accept.local_gpuidx);
+
+	UCCL_LOG_EP << Format("Got proxy request type=%d ", msg.type);
+
+	// the proxy will call accept (receiver side forwarding)
+  if (msg.type == ProxySetupMsg::UCCL_ACCEPT) {
+		DCHECK(false) << "unimplemented UCCL_ACCEPT: RSF is not supported";
+    if (!initialize_engine_by_dev(dev, true))
+			ensure_p2p_listen_socket(dev);
+    resp.status = 0;
+    resp.accept.listen_port = get_p2p_listen_port(dev);
+		resp.accept.dev = dev;
+    ret = send_message(proxy_fd, &resp, sizeof(resp));
+    if (ret == static_cast<int>(sizeof(resp))) {
+      std::string remote_ip;
+      int remote_dev = -1;
+      int remote_gpuidx = -1;
+    	uccl_accept_proxy(dev, msg.accept.local_gpuidx,
+                              remote_ip, &remote_dev, &remote_gpuidx);
+    }
+    close(proxy_fd);
+    return;
+  }
+
+	// the proxy will call connect (sender side forwarding)
+  if (msg.type == ProxySetupMsg::UCCL_CONNECT) {
+    if (!initialize_engine_by_dev(dev, true))
+			ensure_p2p_listen_socket(dev);
+    auto remote_ip = ip_to_str(msg.connect.remote_ip_addr);
+    ConnID conn_id = uccl_connect(dev, msg.connect.local_gpuidx,
+                       msg.connect.remote_dev, msg.connect.remote_gpuidx,
+                       remote_ip, msg.connect.remote_port);
+
+		TopologyPeer sender_peer = topology_db_->getTopologyPeer(msg.connect.sender_topo_id);
+		TopoPeerID proxy_peer_id = topology_db_->getLocalPeerID(msg.connect.local_gpuidx);
+		TopologyPeer proxy_peer = topology_db_->getTopologyPeer(proxy_peer_id);
+
+		constexpr size_t kProxyBufferSz = 1 << 22;
+		// Make mapping between ConnID and ProxyFlowID (unique per neighbour)
+		ProxyFlowID proxy_flow_id = get_next_proxy_flow_id();
+		
+		auto &proxy_state = proxy_states_[msg.connect.local_gpuidx];
+
+		bool desired = false;
+		if (proxy_state->thread_started_.compare_exchange_strong(desired, true)) {
+			auto proxy_forward_thread = std::thread([&proxy_state]() { proxy_state->proxy_forward_fn(); });
+			proxy_forward_thread.detach();
+		}
+
+		std::shared_ptr<ProxyFlowContext> ctx = std::make_shared<ProxyFlowContext>();
+		ctx->conn_id = conn_id;
+		GPU_RT_CHECK(gpuStreamCreate(&ctx->stream));
+
+		void *data;
+		GPU_RT_CHECK(gpuSetDevice(msg.connect.local_gpuidx));
+		GPU_RT_CHECK(gpuMallocAsync(&data, kProxyBufferSz, ctx->stream));
+		GPU_RT_CHECK(gpuMallocAsync(&ctx->buffer.state, sizeof(cuda::atomic<uint32_t>), ctx->stream));
+		GPU_RT_CHECK(gpuMallocAsync(&ctx->cmd, sizeof(ProxyCmd), ctx->stream));
+
+		GPU_RT_CHECK(gpuMemAdvise(data, kProxyBufferSz, cudaMemAdviseSetAccessedBy, sender_peer.gpu_idx));
+		GPU_RT_CHECK(gpuMemAdvise(proxy_state->doorbell_, sizeof(cuda::atomic<uint32_t>), cudaMemAdviseSetAccessedBy, sender_peer.gpu_idx));
+		GPU_RT_CHECK(gpuMemAdvise(ctx->buffer.state, sizeof(cuda::atomic<uint32_t>), cudaMemAdviseSetAccessedBy, sender_peer.gpu_idx));
+		/* Should be fast enough */
+		GPU_RT_CHECK(gpuStreamSynchronize(ctx->stream));
+		int fd;
+		GPU_RT_CHECK(gpuMemGetHandleForAddressRange(&fd, data, kProxyBufferSz, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 1));
+
+		DCHECK(uccl_regmr_dmabuf(conn_id.dev, data, kProxyBufferSz, 0, 0, fd, &ctx->buffer.mh));
+		
+		{
+			std::lock_guard<std::mutex> lock(proxy_state->ctx_map_mu_);
+			proxy_state->proxy_flow_id_to_ctx_[proxy_flow_id] = ctx;
+		}
+
+		resp.status = 0;
+		resp.connect.desc = {
+			.buffer = ctx->buffer.mh->mr->addr,
+			.cmd = ctx->cmd,
+			.state = ctx->buffer.state,
+		};
+		resp.connect.doorbell = proxy_state->doorbell_;
+		resp.connect.proxy_flow_id = proxy_flow_id;
+    DCHECK(send_message(proxy_fd, &resp, sizeof(resp)));
+
+		close(proxy_fd);
+    return;
+  }
+
+  resp.status = -1;
+  DCHECK(send_message(proxy_fd, &resp, sizeof(resp)));
+  close(proxy_fd);
+}
+
+void RDMAEndpoint::ensure_p2p_listen_socket(int dev) {
+  std::lock_guard<std::mutex> lock(p2p_listen_mu_);
+  if (p2p_listen_fds_[dev] >= 0 && p2p_listen_ports_[dev] > 0) return;
+
+  p2p_listen_ports_[dev] = create_listen_socket(&p2p_listen_fds_[dev]);
+  DCHECK(p2p_listen_ports_[dev] >= 0)
+      << "Failed to bind after trying many ports!";
+  printf("P2P listening on port %d\n", p2p_listen_ports_[dev]);
 }
 
 void RDMAEndpoint::create_unified_p2p_socket() {
@@ -873,6 +1122,14 @@ void UcclRDMAEngine::release() {
 }
 
 RDMAEndpoint::~RDMAEndpoint() {
+	UCCL_LOG_EP << "deleting endpoint";
+  proxy_shutdown_.store(true, std::memory_order_release);
+  if (proxy_listen_fd_ >= 0) {
+    ::shutdown(proxy_listen_fd_, SHUT_RDWR);
+    close(proxy_listen_fd_);
+    proxy_listen_fd_ = -1;
+  }
+
   for (auto& [engine_id, engine] : engine_id_to_engine_map_) {
     engine->shutdown();
   }
@@ -885,6 +1142,10 @@ RDMAEndpoint::~RDMAEndpoint() {
   for (auto& [engine_id, engine] : engine_id_to_engine_map_) {
     engine->release();
   }
+
+	for (auto &state : proxy_states_) {
+		state->proxy_shutdown_.store(1);
+	}
 
   cleanup_resources();
 
@@ -1004,6 +1265,93 @@ void RDMAEndpoint::install_ctx_on_engines(int fd, int dev, PeerID peer_id,
   for (auto* poll_ctx : poll_ctx_vec) {
     uccl_wait(poll_ctx);
   }
+}
+
+ConnID RDMAEndpoint::uccl_accept_proxy(int dev, int local_gpuidx,
+                                       std::string& remote_ip, int* remote_dev,
+                                       int* remote_gpuidx) {
+  ensure_p2p_listen_socket(dev);
+	int p2p_listen_fd = get_p2p_listen_fd(dev);
+  return uccl_accept(dev, p2p_listen_fd, local_gpuidx, remote_ip,
+                     remote_dev, remote_gpuidx);
+}
+
+ConnID RDMAEndpoint::uccl_connect_proxy(int dev, int local_gpuidx,
+                                        int remote_dev, int remote_gpuidx,
+                                        std::string remote_ip,
+                                        uint16_t remote_port,
+                                        TopoPeerID remote_peer_id) {
+
+	UCCL_LOG_EP << Format("uccl_connect_proxy called for"
+			"(dev=%d, gpu=%d, peer_id=%d) -> (gpu=%d, peer_id=%d)",
+			dev, local_gpuidx, topology_db_->getLocalPeerID(local_gpuidx),
+			remote_gpuidx, remote_peer_id);
+
+  if (!topology_db_) {
+		UCCL_LOG_EP << "Could not connect to proxy, topology db is not loaded";
+    return uccl_connect(dev, local_gpuidx, remote_dev, remote_gpuidx, remote_ip,
+                        remote_port);
+  }
+
+  auto local_peer = topology_db_->getTopologyPeer(
+      topology_db_->getLocalPeerID(local_gpuidx));
+  auto remote_peer = topology_db_->getTopologyPeer(remote_peer_id);
+  if (local_peer.rail == remote_peer.rail) {
+		UCCL_LOG_EP << "Remote and local peers are direcly connected (on the same rail" << local_peer.rail << ")";
+    return uccl_connect(dev, local_gpuidx, remote_dev, remote_gpuidx, remote_ip,
+                        remote_port);
+  }
+
+  auto proxies =
+      topology_db_->findNextHopSenderSide(local_peer.rail);
+  if (proxies.empty()) {
+    UCCL_LOG_EP << "No peer found for rail " << local_peer.rail
+                << ", fallback to direct connect";
+    return uccl_connect(dev, local_gpuidx, remote_dev, remote_gpuidx, remote_ip,
+                        remote_port);
+  }
+
+  auto proxy_peer = proxies.front();
+	UCCL_LOG_EP << Format("Choosing proxy peer with (peer_id=%d, suid=%d, rail=%d)",
+			proxy_peer.peer_id, proxy_peer.scaleup_id, proxy_peer.rail);
+
+  ProxySetupMsg req = {};
+  req.type = ProxySetupMsg::UCCL_CONNECT;
+	req.connect.local_gpuidx = proxy_peer.gpu_idx;
+	req.connect.remote_dev = remote_dev;
+	req.connect.remote_ip_addr = str_to_ip(remote_ip);
+	req.connect.remote_port = remote_port;
+	req.connect.remote_gpuidx = remote_gpuidx;
+	req.connect.sender_topo_id = topology_db_->getLocalPeerID(local_gpuidx);
+
+  ProxySetupResp resp = {};
+  bool ok = proxy_exchange(req, proxy_peer.ip_addr, proxy_peer.port, &resp);
+  if (!ok || resp.status != 0) {
+    UCCL_LOG_EP << "Failed to bootstrap remote proxy accept for "
+                << ip_to_str(proxy_peer.ip_addr) << ":" << proxy_peer.port
+                << "response status " << resp.status << ", fallback to direct connect";
+    return uccl_connect(dev, local_gpuidx, remote_dev, remote_gpuidx, remote_ip,
+                        remote_port);
+  }
+
+  auto proxy_ip = ip_to_str(proxy_peer.ip_addr);
+  UCCL_LOG_EP << "Redirecting connection from " << remote_peer.peer_id
+              << " to proxy " << proxy_peer.peer_id;
+
+	ProxyFlow *proxy_flow = new ProxyFlow(this, resp.connect.proxy_flow_id);
+	proxy_flow->desc_ = resp.connect.desc;
+	proxy_flow->doorbell_ = resp.connect.doorbell;
+
+	ConnID connId = {
+		.proxy_flow = proxy_flow,
+		.dev = -1,
+	};
+
+	return connId;
+}
+
+ProxyFlow::ProxyFlow(RDMAEndpoint *ep, ProxyFlowID proxy_flow_id) {
+	
 }
 
 ConnID RDMAEndpoint::uccl_connect(int dev, int local_gpuidx, int remote_dev,
@@ -1167,6 +1515,7 @@ ConnID RDMAEndpoint::uccl_connect(int dev, int local_gpuidx, int remote_dev,
   }
 
   return ConnID{.context = flow,
+								.proxy_flow = nullptr,
                 .sock_fd = bootstrap_fd,
                 .flow_id = flow_id,
                 .peer_id = peer_id,
@@ -1312,6 +1661,7 @@ ConnID RDMAEndpoint::uccl_accept(int dev, int listen_fd, int local_gpuidx,
   }
 
   return ConnID{.context = flow,
+								.proxy_flow = nullptr,
                 .sock_fd = bootstrap_fd,
                 .flow_id = flow_id,
                 .peer_id = peer_id,
@@ -1578,6 +1928,17 @@ int RDMAEndpoint::uccl_send_async(UcclFlow* flow, struct Mhandle* mhandle,
   }
 
   return 0;
+}
+
+int RDMAEndpoint::uccl_send_async(ProxyFlow* flow, struct Mhandle* mhandle,
+                                  void const* data, size_t const size,
+                                  struct ucclRequest* ureq) {
+	ureq->context = flow;
+	ureq->send_proxy.rid = flow->next_rid.fetch_add(1);
+	ureq->send_proxy.data = (void *)data;
+	ureq->send_proxy.size = size;
+	
+
 }
 
 int RDMAEndpoint::uccl_write_async(UcclFlow* flow, Mhandle* local_mh, void* src,

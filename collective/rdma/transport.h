@@ -8,6 +8,7 @@
 #include "util/util.h"
 #include "util_rdma.h"
 #include "util_timer.h"
+#include "topology.h"
 #include <glog/logging.h>
 #include <infiniband/verbs.h>
 #include <linux/if_ether.h>
@@ -26,16 +27,9 @@
 #include <unordered_map>
 #include <vector>
 #include <netdb.h>
+#include <cuda/atomic>
 
 namespace uccl {
-
-struct ConnID {
-  void* context;
-  int sock_fd;     // Used for further coordination if necessary.
-  FlowID flow_id;  // Used for RDMAEndpoint to look up UcclFlow.
-  PeerID peer_id;  // Used for UcclEngine to look up RDMAContext.
-  int dev;
-};
 
 struct Mhandle {
   struct ibv_mr* mr;
@@ -92,9 +86,19 @@ class Channel {
   jring_t* ctrl_cmdq_;
 };
 
+class ProxyFlow;
 class UcclFlow;
 class UcclRDMAEngine;
 class RDMAEndpoint;
+
+struct ConnID {
+  void* context;
+	ProxyFlow* proxy_flow; /* TODO(andrei): change this, add tagged enum or something else alltogather */
+  int sock_fd;     // Used for further coordination if necessary.
+  FlowID flow_id;  // Used for RDMAEndpoint to look up UcclFlow.
+  PeerID peer_id;  // Used for UcclEngine to look up RDMAContext.
+  int dev;
+};
 
 /**
  * @brief Buffer pool for work request extension.
@@ -956,6 +960,104 @@ struct PeerInfo {
   int ready;
 };
 
+enum ProxyBufferState : uint32_t {
+	EMPTY, WRITING, FULL
+};
+
+struct ProxyBuffer {
+	Mhandle *mh; /* proxy GPU resident */
+	cuda::atomic<ProxyBufferState> *state; /* proxy GPU resident */
+};
+
+struct ProxyCmd {
+	size_t len;
+	uint16_t proxy_rid;
+};
+
+struct ProxyBufferDescriptor {
+	void *buffer;
+	ProxyCmd *cmd;
+	cuda::atomic<ProxyBufferState> *state;
+};
+
+class ProxyFlow {
+public:
+	ProxyFlow(RDMAEndpoint *ep, ProxyFlowID proxy_flow_id);
+private:
+	std::atomic<uint16_t> next_rid;
+	ProxyFlowID proxy_flow_id_;
+	ProxyBufferDescriptor desc_;
+	cuda::atomic<uint32_t> *doorbell_;
+	RDMAEndpoint *ep_;
+	gpuStream_t stream_;
+	friend class RDMAEndpoint;
+};
+
+
+struct ProxySetupMsg {
+	enum Type {
+		UCCL_ACCEPT = 1, /* unimplemented */
+    UCCL_CONNECT,
+	} type;
+
+	union {
+		struct {
+      int local_gpuidx;
+		} accept;
+		/* request for porxy connection, establishes both UcclFlow and ProxyFlow */
+    struct {
+      int local_gpuidx;
+      int remote_dev;
+      int remote_gpuidx;
+      uint32_t remote_ip_addr;
+      uint16_t remote_port;
+			TopoPeerID sender_topo_id;
+    } connect;
+	};
+};
+
+struct ProxySetupResp {
+  int status;
+	union {
+		struct {
+			uint16_t dev;
+			uint16_t listen_port;
+		} accept;
+		struct {
+			ProxyFlowID proxy_flow_id;
+			ProxyBufferDescriptor desc;
+			cuda::atomic<uint32_t> *doorbell; /* CPU managed doorbell */
+		} connect;
+	};
+};
+
+// Contains metadata for a proxy flow
+struct ProxyFlowContext {
+	ProxyBuffer buffer;
+	ProxyCmd *cmd;
+	ConnID conn_id;
+	gpuStream_t stream;
+};
+
+/* Contains all the information for a proxy GPU */
+class ProxyState {
+public:
+	ProxyState(RDMAEndpoint *ep, int gpu_idx);
+	~ProxyState();
+
+	void proxy_forward_fn();
+private:
+	RDMAEndpoint *ep_;
+	int gpu_idx_;
+	cuda::atomic<uint32_t> *doorbell_;
+	std::unordered_map<ProxyFlowID, std::shared_ptr<ProxyFlowContext>> proxy_flow_id_to_ctx_;
+	std::mutex ctx_map_mu_;
+	std::atomic<uint32_t> proxy_shutdown_;
+	std::atomic<bool> thread_started_;
+
+	friend class RDMAEndpoint;
+};
+
 /**
  * @class RDMAEndpoint
  * @brief application-facing interface, communicating with `UcclRDMAEngine'
@@ -1008,6 +1110,11 @@ class RDMAEndpoint {
 
   std::atomic<PeerID> next_peer_id_ = 1;
 
+	std::atomic<ProxyFlowID> next_proxy_flow_id_;
+
+	// Mapping from gpu_idx to ProxyState
+	std::vector<std::unique_ptr<ProxyState>> proxy_states_;
+
   std::vector<std::vector<Spin>> flow_id_spin_;
   std::vector<std::vector<FlowID>> next_flow_id_;
 
@@ -1020,6 +1127,9 @@ class RDMAEndpoint {
 
  public:
   RDMAEndpoint(int num_engines_per_dev);
+	
+	// Topology description
+	std::shared_ptr<TopologyDb> topology_db_;
 
   ~RDMAEndpoint();
 
@@ -1076,12 +1186,21 @@ class RDMAEndpoint {
   ConnID uccl_connect(int dev, int local_gpuidx, int remote_dev,
                       int remote_gpuidx, std::string remote_ip,
                       uint16_t remote_port);
+  ConnID uccl_connect_proxy(int dev, int local_gpuidx, int remote_dev,
+                            int remote_gpuidx, std::string remote_ip,
+                            uint16_t remote_port, TopoPeerID remote_peer_id);
 
   // Accept a connection using the given listen_fd. <remote_ip, remote_dev> is
   // returned. This function is thread-safe.
   ConnID uccl_accept(int dev, int listen_fd, int local_gpuidx,
                      std::string& remote_ip, int* remote_dev,
                      int* remote_gpuidx);
+  ConnID uccl_accept_proxy(int dev, int local_gpuidx, std::string& remote_ip,
+                           int* remote_dev, int* remote_gpuidx);
+
+  TopoPeerID get_local_topology_peer_id(int gpu_idx) {
+    return topology_db_->getLocalPeerID(gpu_idx);
+  }
 
   bool is_local_leader(int ldev, int lgpu, std::string lip, uint16_t lport,
                        int rdev, int rgpu, std::string rip, uint16_t rport) {
@@ -1121,6 +1240,9 @@ class RDMAEndpoint {
 
   // Post a buffer to engine for sending data asynchronously.
   int uccl_send_async(UcclFlow* flow, struct Mhandle* mhandle, void const* data,
+                      size_t const size, struct ucclRequest* ureq);
+
+  int uccl_send_async(ProxyFlow* flow, struct Mhandle* mhandle, void const* data,
                       size_t const size, struct ucclRequest* ureq);
 
   int prepare_fifo_metadata(UcclFlow* flow, struct Mhandle** mhandles,
@@ -1187,6 +1309,13 @@ class RDMAEndpoint {
                                                 FlowID flow_id, UcclFlow* flow,
                                                 bool is_send);
 
+	// Creates a boostrap socket for the device used when the proxy has to accept connetions
+  void ensure_p2p_listen_socket(int dev);
+
+	inline ProxyFlowID get_next_proxy_flow_id() {
+		return next_proxy_flow_id_.fetch_add(1);
+	} 
+
   inline void inc_load_on_engine(int engine_id) {
     engine_load_vec_[engine_id]->fetch_add(1);
   }
@@ -1217,13 +1346,26 @@ class RDMAEndpoint {
     std::atomic_thread_fence(std::memory_order_acquire);
 
     ctx_pool_->push(ctx);
-  }
+	}
+
+	std::shared_ptr<ProxyFlow> make_scaleup_connection(TopologyPeer source, TopologyPeer dest,
+																						FlowID flow_id);
+	std::shared_ptr<ProxyFlow> register_scaleup_connection(TopologyPeer source, TopologyPeer dest,
+																						FlowID flow_id, ProxyFlowID proxy_flow_id);
 
   std::thread stats_thread_;
   void stats_thread_fn();
   std::mutex stats_mu_;
   std::condition_variable stats_cv_;
   std::atomic<bool> shutdown_{false};
+
+  int proxy_listen_fd_ = -1;
+  std::thread proxy_thread_;
+  std::atomic<bool> proxy_shutdown_{false};
+  std::mutex p2p_listen_mu_;
+
+  void proxy_server_fn();
+  void handle_proxy_request(int proxy_fd);
 
   friend class UcclFlow;
 };

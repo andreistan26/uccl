@@ -13,7 +13,7 @@ set -e
 # -----------------------
 
 TARGET=${1:-cuda}
-BUILD_TYPE=${2:-all}
+BUILD_TYPE=${2:-p2p}
 PY_VER=${3:-$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")}
 ARCH="$(uname -m)"
 # The default for ROCM_IDX_URL depends on the gfx architecture of your GPU and the index URLs may change.
@@ -238,25 +238,6 @@ fi
 
 # Detect stale builder image
 # If a builder image exists...
-hash_image=$(docker images -q ${IMAGE_NAME})
-if [[ "${hash_image}" != "" ]]; then
-
-  # Get its and its dockerfile's timestamps
-  ts_dockerfile=$(date -r ${DOCKERFILE} --iso-8601=seconds)
-  ts_image=$(docker inspect -f '{{ .Created }}' ${IMAGE_NAME})
-
-  # If image is stale, suggest deleting & purging it
-  if [[ "${ts_dockerfile}" > "${ts_image}" ]]; then
-      echo "WARNING: builder image '${IMAGE_NAME}' is older than its source (${DOCKERFILE})" >&2
-      echo "Please consider removing it, pruning the builder cache, and retrying the build to regenerate it." >&2
-      echo " " >&2
-      echo "  $ docker image rm '${IMAGE_NAME}'" >&2
-      echo "  $ docker buildx prune -f" >&2
-      echo " " >&2
-      echo "NOTE: this may also prune unrelated builder cache images!" >&2
-      sleep 1
-  fi
-fi
 
 # Build the builder image (contains toolchain + CUDA/ROCm)
 echo "[1/3] Building Docker image ${IMAGE_NAME} using ${DOCKERFILE}..."
@@ -268,12 +249,6 @@ BUILD_ARGS="--build-arg PY_VER=${PY_VER}"
 if [[ -n "${BASE_IMAGE:-}" ]]; then
   BUILD_ARGS+=" --build-arg BASE_IMAGE=${BASE_IMAGE}"
 fi
-if [[ "$ARCH" == "aarch64" ]]; then
-  docker build --platform=linux/arm64 $BUILD_ARGS -t "$IMAGE_NAME" -f "$DOCKERFILE" .
-else
-  docker build $BUILD_ARGS -t "$IMAGE_NAME" -f "$DOCKERFILE" .
-fi
-
 echo "[2/3] Running build inside container..."
 
 # Auto-detect CUDA architecture for ep build
@@ -313,71 +288,49 @@ fi
 
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-${DETECTED_GPU_ARCH}}"
 
-docker run --rm --user "$(id -u):$(id -g)" \
-  -v /etc/passwd:/etc/passwd:ro \
-  -v /etc/group:/etc/group:ro \
-  -v $HOME:$HOME \
-  -v "$(pwd)":/io \
-  -e TARGET="${TARGET}" \
-  -e PY_VER="${PY_VER}" \
-  -e ARCH="${ARCH}" \
-  -e ROCM_IDX_URL="${ROCM_IDX_URL}" \
-  -e IS_EFA="${IS_EFA}" \
-  -e WHEEL_DIR="${WHEEL_DIR}" \
-  -e BUILD_TYPE="${BUILD_TYPE}" \
-  -e USE_TCPX="${USE_TCPX:-0}" \
-  -e USE_EFA="${USE_EFA:-0}" \
-  -e USE_IB="${USE_IB:-0}" \
-  -e MAKE_NORMAL_MODE="${MAKE_NORMAL_MODE:-}" \
-  -e TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-}" \
-  -e FUNCTION_DEF="$(declare -f build_rccl_nccl_h build_ccl_rdma build_ccl_efa build_p2p build_ep build_eccl)" \
-  -w /io \
-  "$IMAGE_NAME" /bin/bash -c '
-    set -euo pipefail
+set -euo pipefail
 
-    if [[ "$TARGET" == "therock" ]]; then
+if [[ "$TARGET" == "therock" ]]; then
 
-      # Setup requested Python (PyPA images have all versions pre-installed)
-      PY_V=$(echo ${PY_VER} | tr -d .)
-      export PATH=/opt/python/cp${PY_V}-cp${PY_V}/bin:$PATH
+  # Setup requested Python (PyPA images have all versions pre-installed)
+  PY_V=$(echo ${PY_VER} | tr -d .)
+  export PATH=/opt/python/cp${PY_V}-cp${PY_V}/bin:$PATH
 
-      # Python environment with ROCm from TheRock
-      python3 -m venv /tmp/venv && . /tmp/venv/bin/activate
-      pip3 install --no-cache-dir --upgrade pip
-      pip3 install --no-cache-dir build auditwheel pybind11
-      pip3 install --no-cache-dir rocm[libraries,devel] --index-url ${ROCM_IDX_URL}
-    fi
+  # Python environment with ROCm from TheRock
+  python3 -m venv /tmp/venv && . /tmp/venv/bin/activate
+  pip3 install --no-cache-dir --upgrade pip
+  pip3 install --no-cache-dir build auditwheel pybind11
+  pip3 install --no-cache-dir rocm[libraries,devel] --index-url ${ROCM_IDX_URL}
+fi
 
-    eval "$FUNCTION_DEF"
+if [[ "$TARGET" == rocm* ]]; then
+  build_rccl_nccl_h
+fi
 
-    if [[ "$TARGET" == rocm* ]]; then
-      build_rccl_nccl_h
-    fi
+if [[ "$BUILD_TYPE" == "ccl_rdma" ]]; then
+  build_ccl_rdma "$TARGET" "$ARCH" "$IS_EFA"
+elif [[ "$BUILD_TYPE" == "ccl_efa" ]]; then
+  build_ccl_efa "$TARGET" "$ARCH" "$IS_EFA"
+elif [[ "$BUILD_TYPE" == "p2p" ]]; then
+  build_p2p "$TARGET" "$ARCH" "$IS_EFA"
+elif [[ "$BUILD_TYPE" == "ep" ]]; then
+  build_ep "$TARGET" "$ARCH" "$IS_EFA"
+elif [[ "$BUILD_TYPE" == "eccl" ]]; then
+  build_eccl "$TARGET" "$ARCH" "$IS_EFA"
+elif [[ "$BUILD_TYPE" == "all" ]]; then
+  build_ccl_rdma "$TARGET" "$ARCH" "$IS_EFA"
+  build_ccl_efa "$TARGET" "$ARCH" "$IS_EFA"
+  build_p2p "$TARGET" "$ARCH" "$IS_EFA"
+  # build_ep "$TARGET" "$ARCH" "$IS_EFA"
+  # build_eccl "$TARGET" "$ARCH" "$IS_EFA"
+fi
 
-    if [[ "$BUILD_TYPE" == "ccl_rdma" ]]; then
-      build_ccl_rdma "$TARGET" "$ARCH" "$IS_EFA"
-    elif [[ "$BUILD_TYPE" == "ccl_efa" ]]; then
-      build_ccl_efa "$TARGET" "$ARCH" "$IS_EFA"
-    elif [[ "$BUILD_TYPE" == "p2p" ]]; then
-      build_p2p "$TARGET" "$ARCH" "$IS_EFA"
-    elif [[ "$BUILD_TYPE" == "ep" ]]; then
-      build_ep "$TARGET" "$ARCH" "$IS_EFA"
-    elif [[ "$BUILD_TYPE" == "eccl" ]]; then
-      build_eccl "$TARGET" "$ARCH" "$IS_EFA"
-    elif [[ "$BUILD_TYPE" == "all" ]]; then
-      build_ccl_rdma "$TARGET" "$ARCH" "$IS_EFA"
-      build_ccl_efa "$TARGET" "$ARCH" "$IS_EFA"
-      build_p2p "$TARGET" "$ARCH" "$IS_EFA"
-      # build_ep "$TARGET" "$ARCH" "$IS_EFA"
-      # build_eccl "$TARGET" "$ARCH" "$IS_EFA"
-    fi
+ls -lh uccl/
+ls -lh uccl/lib/
 
-    ls -lh uccl/
-    ls -lh uccl/lib/
-
-    # Emit TheRock init code
-    if [[ "$TARGET" == "therock" ]]; then
-      echo "
+# Emit TheRock init code
+if [[ "$TARGET" == "therock" ]]; then
+  echo "
 def initialize():
   import rocm_sdk
   rocm_sdk.initialize_process(preload_shortnames=[
@@ -397,63 +350,61 @@ def initialize():
   check_version=\"$(rocm-sdk version)\")
 " > uccl/_rocm_init.py
 
-      # Back-up setup.py and emit UCCL package dependence on TheRock
-      BACKUP_FN=$(mktemp -p . -t setup.py.XXXXXX)
-      cp ./setup.py ${BACKUP_FN}
-      sed -i "s/\"rocm\": \[\],/\"rocm\": \[\"rocm\[libraries\]==$(rocm-sdk version)\"\, \"torch\", \"numpy\"],/;" setup.py
+  # Back-up setup.py and emit UCCL package dependence on TheRock
+  BACKUP_FN=$(mktemp -p . -t setup.py.XXXXXX)
+  cp ./setup.py ${BACKUP_FN}
+  sed -i "s/\"rocm\": \[\],/\"rocm\": \[\"rocm\[libraries\]==$(rocm-sdk version)\"\, \"torch\", \"numpy\"],/;" setup.py
 
-      export PIP_EXTRA_INDEX_URL=${ROCM_IDX_URL}
-    fi
+  export PIP_EXTRA_INDEX_URL=${ROCM_IDX_URL}
+fi
 
-    python3 -m build
+python3 -m build
 
-    if [[ "$TARGET" == "therock" ]]; then
-      # Undo UCCL package dependence on TheRock wheels after the build is done
-      mv ${BACKUP_FN} setup.py
-    fi
+if [[ "$TARGET" == "therock" ]]; then
+  # Undo UCCL package dependence on TheRock wheels after the build is done
+  mv ${BACKUP_FN} setup.py
+fi
 
-    auditwheel repair dist/uccl-*.whl \
-      --exclude "libtorch*.so" \
-      --exclude "libc10*.so" \
-      --exclude "libibverbs.so.1" \
-      --exclude "libcudart.so.12" \
-      --exclude "libamdhip64.so.*" \
-      --exclude "libcuda.so.1" \
-      --exclude "libefa.so.1" \
-      -w /io/${WHEEL_DIR}
+auditwheel repair dist/uccl-*.whl \
+  --exclude "libtorch*.so" \
+  --exclude "libc10*.so" \
+  --exclude "libibverbs.so.1" \
+  --exclude "libcudart.so.12" \
+  --exclude "libamdhip64.so.*" \
+  --exclude "libcuda.so.1" \
+  --exclude "libefa.so.1" \
+  -w /io/${WHEEL_DIR}
 
-    # Add backend tag to wheel filename using local version identifier
-    if [[ "$TARGET" == rocm* || "$TARGET" == "therock" ]]; then
-      # Adjust TARGET to the preferred wheel name suffix for python-packaged ROCm, e.g. "rocm7.9.0rc1"
-      if [[ "$TARGET" == "therock" ]]; then
-        TARGET="rocm$(rocm-sdk version)"
-      fi
-      cd /io/${WHEEL_DIR}
-      for wheel in uccl-*.whl; do
-        if [[ -f "$wheel" ]]; then
-          # Extract wheel name components: uccl-version-python-abi-platform.whl
-          if [[ "$wheel" =~ ^(uccl-)([^-]+)-([^-]+-[^-]+-.+)(\.whl)$ ]]; then
-            name="${BASH_REMATCH[1]}"
-            version="${BASH_REMATCH[2]}"
-            python_abi_platform="${BASH_REMATCH[3]}"
-            suffix="${BASH_REMATCH[4]}"
-            
-            # Add backend to version using local identifier: uccl-version+backend-python-abi-platform.whl
-            new_wheel="${name}${version}+${TARGET}-${python_abi_platform}${suffix}"
-            
-            echo "Renaming wheel: $wheel -> $new_wheel"
-            mv "$wheel" "$new_wheel"
-          else
-            echo "Warning: Could not parse wheel filename: $wheel"
-          fi
-        fi
-      done
-      cd /io
+# Add backend tag to wheel filename using local version identifier
+if [[ "$TARGET" == rocm* || "$TARGET" == "therock" ]]; then
+  # Adjust TARGET to the preferred wheel name suffix for python-packaged ROCm, e.g. "rocm7.9.0rc1"
+  if [[ "$TARGET" == "therock" ]]; then
+	TARGET="rocm$(rocm-sdk version)"
+  fi
+  cd /io/${WHEEL_DIR}
+  for wheel in uccl-*.whl; do
+	if [[ -f "$wheel" ]]; then
+	  # Extract wheel name components: uccl-version-python-abi-platform.whl
+	  if [[ "$wheel" =~ ^(uccl-)([^-]+)-([^-]+-[^-]+-.+)(\.whl)$ ]]; then
+		name="${BASH_REMATCH[1]}"
+		version="${BASH_REMATCH[2]}"
+		python_abi_platform="${BASH_REMATCH[3]}"
+		suffix="${BASH_REMATCH[4]}"
+		
+		# Add backend to version using local identifier: uccl-version+backend-python-abi-platform.whl
+		new_wheel="${name}${version}+${TARGET}-${python_abi_platform}${suffix}"
+		
+		echo "Renaming wheel: $wheel -> $new_wheel"
+		mv "$wheel" "$new_wheel"
+	  else
+		echo "Warning: Could not parse wheel filename: $wheel"
+	  fi
+	fi
+  done
+  cd /io
     fi
     
     auditwheel show /io/${WHEEL_DIR}/*.whl
-  '
-
 # 3. Done
 echo "[3/3] Wheel built successfully (stored in ${WHEEL_DIR}):"
 ls -lh "${WHEEL_DIR}"/uccl-*.whl || true

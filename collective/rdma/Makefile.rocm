@@ -5,7 +5,7 @@ RCCL_HOME:=$(ABS_REPO_ROOT)/thirdparty/rccl
 HIP_HOME?=/opt/rocm
 CONDA_LIB_HOME?=/usr/lib
 
-INC = -I./ -I$(ABS_REPO_ROOT)/include -I$(HIP_HOME)/include -I${CONDA_LIB_HOME}/../include -L${CONDA_LIB_HOME}
+INC = -I./ -I$(ABS_REPO_ROOT)/include -I$(ABS_REPO_ROOT)/thirdparty/json/include -I$(HIP_HOME)/include -I${CONDA_LIB_HOME}/../include -L${CONDA_LIB_HOME}
 LIBS = -lglog -lgflags -lgtest -lz -lelf -libverbs -L ${HIP_HOME}/lib -lamdhip64 -lpthread -ldl
 LIBS_SHARED = -lglog -lgflags -lgtest -lz -lelf -libverbs -lpthread -ldl
 # Added -MMD -MP for automatic dependency generation
@@ -14,10 +14,11 @@ PLUGIN_SO = librccl-net-uccl.so
 NCCL_INC:= -I$(RCCL_HOME)/build/release/include -I$(RCCL_HOME)/src/include -I$(HIP_HOME)/include
 
 lib_src = $(wildcard *.cc)
+lib_src += $(wildcard *.cpp)
 lib_src := $(filter-out %_main.cc,$(lib_src))
 lib_src := $(filter-out %_test.cc,$(lib_src))
 lib_src := $(filter-out %_plugin.cc,$(lib_src))
-lib_obj = $(lib_src:.cc=.o)
+lib_obj = $(patsubst %.cc,%.o,$(patsubst %.cpp,%.o,$(lib_src)))
 
 test_src = $(wildcard *_test.cc)
 test_src := $(filter-out rdma_test.cc,$(test_src))
@@ -34,6 +35,9 @@ build: $(test_bin) $(lib_obj) $(PLUGIN_SO) librdma_hip.a
 	g++ $< -o $@ $(lib_obj) $(INC) $(LIBS) $(CXXFLAGS)
 
 %.o: %.cc
+	g++ -c $< -o $@ $(INC) $(CXXFLAGS)
+
+%.o: %.cpp
 	g++ -c $< -o $@ $(INC) $(CXXFLAGS)
 
 $(PLUGIN_SO): nccl_plugin.cc $(lib_obj)

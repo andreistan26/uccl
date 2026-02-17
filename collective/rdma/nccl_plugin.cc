@@ -2,11 +2,20 @@
 #include "transport.h"
 #include "transport_config.h"
 #include "util_rdma.h"
+#include "topology.h"
+
 #include <glog/logging.h>
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cstring>
+#include <map>
 #include <mutex>
+#include <set>
+#include <string>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 using namespace uccl;
 
 char const* PLUGIN_NAME = "RDMA_Plugin";
@@ -29,7 +38,13 @@ class ucclRequestBuffPool : public BuffPool {
 
 std::shared_ptr<RDMAEndpoint> ep;
 
-enum ConnState { kConnInit = 0, kConnConnecting, kConnConnected };
+enum ConnState {
+  kConnInit = 0,
+  kConnConnecting,
+  kConnProxyConecting,
+  kConnectingProxy,
+  kConnConnected
+};
 
 struct ucclBaseComm {
   int dev;
@@ -54,9 +69,11 @@ struct ucclHandle {
   uint16_t listen_port;
   int remote_dev;
   int remote_gpuidx;
+	TopoPeerID peer_id;
   enum ConnState state = kConnInit;
   AsyncConnectState connect_buffer;
 };
+
 static_assert(sizeof(struct ucclHandle) < NCCL_NET_HANDLE_MAXSIZE,
               "ucclHandle size too large");
 
@@ -320,6 +337,7 @@ ncclResult_t pluginListen(int dev, void* opaqueHandle, void** listenComm) {
   handle->listen_port = ntohs(serv_addr.sin_port);
   handle->remote_dev = dev;
   handle->remote_gpuidx = local_gpuidx;
+  handle->peer_id = ep->get_local_topology_peer_id(local_gpuidx);
 
   struct ucclListenComm* lcomm =
       (struct ucclListenComm*)calloc(1, sizeof(struct ucclListenComm));
@@ -351,6 +369,7 @@ ncclResult_t pluginConnect(int dev, void* opaque_handle, void** sendComm,
   auto best_dev = ep->get_best_dev_idx(local_gpuidx);
   if (dev != best_dev) dev = best_dev;
 
+
   if (ep->initialize_engine_by_dev(dev, false)) {
     UCCL_LOG_PLUGIN << "pluginConnect initialize_engine_by_dev pid: "
                     << getpid() << ", dev: " << dev
@@ -358,14 +377,13 @@ ncclResult_t pluginConnect(int dev, void* opaque_handle, void** sendComm,
   }
 
   std::string remote_ip_str = ip_to_str(handle->ip_addr_u32);
-
   if (handle->state == kConnInit) {
     handle->state = kConnConnecting;
     // Delegate connection to another thread.
     std::thread t = std::thread([dev, local_gpuidx, handle, remote_ip_str] {
-      handle->connect_buffer.base.conn_id = ep->uccl_connect(
+      handle->connect_buffer.base.conn_id = ep->uccl_connect_proxy(
           dev, local_gpuidx, handle->remote_dev, handle->remote_gpuidx,
-          remote_ip_str, handle->listen_port);
+          remote_ip_str, handle->listen_port, handle->peer_id);
       handle->connect_buffer.base.dev = dev;
       std::atomic_thread_fence(std::memory_order_release);
       handle->state = kConnConnected;
@@ -473,6 +491,8 @@ ncclResult_t pluginIsend(void* sendComm, void* data, int size, int tag,
   struct ucclSendComm* scomm = (struct ucclSendComm*)sendComm;
   auto conn_id = scomm->base.conn_id;
   struct Mhandle* mh = (struct Mhandle*)mhandle;
+
+	
 
   uint64_t addr;
   auto dev = scomm->base.dev;

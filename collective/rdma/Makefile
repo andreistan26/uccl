@@ -4,7 +4,7 @@ ABS_REPO_ROOT := $(shell realpath $(ABS_ROOT_PATH)/../..)
 NCCL_HOME:=$(ABS_REPO_ROOT)/thirdparty/nccl
 CUDA_HOME?=/usr/local/cuda
 
-INC = -I./ -I$(CUDA_HOME)/include -I$(ABS_REPO_ROOT)/include
+INC = -I./ -I$(CUDA_HOME)/include -I$(ABS_REPO_ROOT)/include -I$(ABS_REPO_ROOT)/thirdparty/json/include
 LIBS = -lglog -lgflags -lgtest -lz -lelf -libverbs -L /usr/local/cuda/lib64 -lcudart -lpthread
 LIBS_SHARED = -lglog -lgflags -lgtest -lz -lelf -libverbs
 # Added -MMD -MP for automatic dependency generation
@@ -13,10 +13,11 @@ PLUGIN_SO = libnccl-net-uccl.so
 NCCL_INC:= -I$(NCCL_HOME)/build/include -I$(NCCL_HOME)/src/include -I$(CUDA_HOME)/include
 
 lib_src = $(wildcard *.cc)
+lib_src += $(wildcard *.cpp)
 lib_src := $(filter-out %_main.cc,$(lib_src))
 lib_src := $(filter-out %_test.cc,$(lib_src))
 lib_src := $(filter-out %_plugin.cc,$(lib_src))
-lib_obj = $(lib_src:.cc=.o)
+lib_obj = $(patsubst %.cc,%.o,$(patsubst %.cpp,%.o,$(lib_src)))
 
 test_src = $(wildcard *_test.cc)
 test_bin = $(test_src:.cc=)
@@ -34,6 +35,9 @@ azure: $(test_bin) $(lib_obj)
 	g++ $< -o $@ $(lib_obj) $(INC) $(LIBS) $(CXXFLAGS)
 
 %.o: %.cc
+	g++ -c $< -o $@ $(INC) $(CXXFLAGS)
+
+%.o: %.cpp
 	g++ -c $< -o $@ $(INC) $(CXXFLAGS)
 
 $(PLUGIN_SO): nccl_plugin.cc $(lib_obj)

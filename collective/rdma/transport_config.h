@@ -32,6 +32,11 @@ UCCL_PARAM(CHUNK_SIZE_KB, "CHUNK_SIZE_KB", 64);
 // Number of CUDA/HIP streams per engine.
 UCCL_PARAM(NumGpuRtStreams, "NUM_GPU_RT_STREAMS", 4);
 
+// Enable Rail Optimized Routing
+static constexpr bool kRailOptimizedRouting = true;
+// Port for proxy connection handling
+UCCL_PARAM(RO_PROXY_PORT, "RO_PROXY_PORT", 8331);
+
 static constexpr uint32_t MAX_PEER = 2048;
 // Maximum number of flows (one-way) on each engine.
 static constexpr uint32_t MAX_FLOW =
@@ -144,7 +149,7 @@ static uint32_t kMaxTxBytesThres =
 // # of Rx work handled in one loop.
 static constexpr uint32_t kMaxRxWork = 8;
 // Completion queue (CQ) size.
-static constexpr int kCQSize = 16384;
+static constexpr int kCQSize = 16384 / 16;
 // Interval for posting a signal WQE.
 // static constexpr uint32_t kSignalInterval = kCQSize >> 1;
 static constexpr uint32_t kSignalInterval = 1;
@@ -204,7 +209,7 @@ static constexpr size_t kSlowTimerIntervalUs = 1000;
 
 /// Debugging and testing.
 // Disable hardware timestamp.
-static constexpr bool kTestNoHWTimestamp = false;
+static constexpr bool kTestNoHWTimestamp = true;
 // Use constant(maximum) rate for transmission.
 static constexpr bool kTestConstantRate = false;
 // Test lossy network.

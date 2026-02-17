@@ -26,6 +26,7 @@
 namespace uccl {
 typedef uint64_t FlowID;
 typedef uint64_t PeerID;
+typedef uint64_t ProxyFlowID;
 
 class RDMAContext;
 class RDMAFactory;
@@ -161,7 +162,7 @@ struct RemoteRDMAContext {
   struct ibv_ah* dest_ah;
 };
 
-enum ReqType { ReqTx, ReqRx, ReqFlush, ReqTxRC, ReqRxRC, ReqRead, ReqWrite };
+enum ReqType { ReqTx, ReqRx, ReqFlush, ReqTxRC, ReqRxRC, ReqRead, ReqWrite, reqTxProxy };
 
 /**
  * @brief ucclRequest is a handle provided by the user to post a request to UCCL
@@ -204,6 +205,11 @@ struct ucclRequest {
       uint32_t sent_offset;
       uint32_t acked_bytes;  // RC only.
     } send;
+		struct {
+			void *data;
+			size_t size;
+			int rid;
+		} send_proxy;
   };
   uint64_t rtt_tsc;
 };
@@ -572,6 +578,10 @@ class RDMAFactory {
     return it->second;
   }
 
+	static inline std::map<int, int> get_gpu_dev_map() {
+		return rdma_ctl->gpu_to_dev_idx_;
+	}
+
   std::string to_string(void) const;
 };
 
@@ -738,15 +748,21 @@ class SharedIOContext {
       send_cq_ex_ = (struct ibv_cq_ex*)util_rdma_create_cq(context, kCQSize);
       recv_cq_ex_ = (struct ibv_cq_ex*)util_rdma_create_cq(context, kCQSize);
     }
-    UCCL_INIT_CHECK(send_cq_ex_ != nullptr, "util_rdma_create_cq_ex failed");
-    UCCL_INIT_CHECK(recv_cq_ex_ != nullptr, "util_rdma_create_cq_ex failed");
+  if (send_cq_ex_ == NULL)
+	fprintf(stdout, "ibv_create_cq_ex failed: %s (errno=%d)\n",
+		strerror(errno), errno);
+  if (recv_cq_ex_ == NULL)
+	fprintf(stdout, "ibv_create_cq_ex failed: %s (errno=%d)\n",
+		strerror(errno), errno);
+    UCCL_INIT_CHECK(send_cq_ex_ != nullptr, "util_rdma_create_cq_ex fail");
+    UCCL_INIT_CHECK(recv_cq_ex_ != nullptr, "util_rdma_create_cq_ex fail");
 
     if (support_cq_ex_) {
       int ret =
           util_rdma_modify_cq_attr(send_cq_ex_, kCQMODCount, kCQMODPeriod);
-      UCCL_INIT_CHECK(ret == 0, "util_rdma_modify_cq_attr failed");
+      UCCL_INIT_CHECK(ret == 0, "util_rdma_modify_cq_attr faile");
       ret = util_rdma_modify_cq_attr(recv_cq_ex_, kCQMODCount, kCQMODPeriod);
-      UCCL_INIT_CHECK(ret == 0, "util_rdma_modify_cq_attr failed");
+      UCCL_INIT_CHECK(ret == 0, "util_rdma_modify_cq_attr faile");
     }
 
     srq_ = util_rdma_create_srq(pd, kMaxSRQ, 1, 0);
