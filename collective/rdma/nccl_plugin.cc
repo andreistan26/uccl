@@ -459,6 +459,11 @@ ncclResult_t pluginRegMr(void* collComm, void* data, size_t size, int type,
                          void** mhandle) {
   int ret;
   struct ucclBaseComm* base = (struct ucclBaseComm*)collComm;
+	if (base->conn_id.context == nullptr) {
+		*mhandle = nullptr;
+		return ncclSuccess;
+	}
+
   ret = ep->uccl_regmr((UcclFlow*)base->conn_id.context, data, size, type,
                        (struct Mhandle**)mhandle);
   UCCL_LOG_PLUGIN << "RegMr, " << size << ", " << base->conn_id.flow_id
@@ -472,6 +477,11 @@ ncclResult_t pluginRegMrDmaBuf(void* collComm, void* data, size_t size,
                                void** mhandle) {
   int ret;
   struct ucclBaseComm* base = (struct ucclBaseComm*)collComm;
+	if (base->conn_id.context == nullptr) {
+		*mhandle = nullptr;
+		return ncclSuccess;
+	}
+
   ret = ep->uccl_regmr_dmabuf((UcclFlow*)base->conn_id.context, data, size,
                               type, offset, fd, (struct Mhandle**)mhandle);
   UCCL_LOG_PLUGIN << "RegMrDmaBuf, " << size << ", " << base->conn_id.flow_id
@@ -482,7 +492,8 @@ ncclResult_t pluginRegMrDmaBuf(void* collComm, void* data, size_t size,
 
 ncclResult_t pluginDeregMr(void* collComm, void* mhandle) {
   struct ucclBaseComm* base = (struct ucclBaseComm*)collComm;
-  ep->uccl_deregmr((struct Mhandle*)mhandle);
+	if (mhandle != nullptr)
+		ep->uccl_deregmr((struct Mhandle*)mhandle);
   return ncclSuccess;
 }
 
@@ -504,7 +515,14 @@ ncclResult_t pluginIsend(void* sendComm, void* data, int size, int tag,
   }
 
   struct ucclRequest* req = reinterpret_cast<struct ucclRequest*>(addr);
-  if (ep->uccl_send_async((UcclFlow*)conn_id.context, mh, data, size, req)) {
+	int ret;
+	if (conn_id.context == nullptr) {
+		ep->uccl_send_async((UcclFlow*)conn_id.context, mh, data, size, req);
+	} else {
+		ep->uccl_send_async(conn_id.proxy_flow, mh, data, size, req);
+	}
+
+	if (ret) {
     scomm->base.uccl_req_pool->free_buff(reinterpret_cast<uint64_t>(req));
     *request = nullptr;
     return ncclSuccess;

@@ -863,10 +863,10 @@ void ProxyState::proxy_forward_fn() {
 	}
 }
 
-ProxyFlow::ProxyFlow(RDMAEndpoint *ep, ProxyFlowID proxy_flow_id) :
-	ep_(ep), proxy_flow_id_(proxy_flow_id) {
+ProxyFlow::ProxyFlow(RDMAEndpoint *ep, ProxyFlowID proxy_flow_id, int src_gpu, int dest_gpu) :
+	ep_(ep), proxy_flow_id_(proxy_flow_id), src_gpu_(src_gpu), dest_gpu_(dest_gpu) {
+	GPU_RT_CHECK(gpuSetDevice(src_gpu_));
 	GPU_RT_CHECK(gpuStreamCreate(&stream_));
-	doorbell_ = new cuda::atomic<uint32_t>();
 }
 
 ProxyState::ProxyState(RDMAEndpoint *ep, int gpu_idx) :
@@ -915,7 +915,7 @@ void RDMAEndpoint::handle_proxy_request(int proxy_fd) {
 	// the proxy will call accept (receiver side forwarding)
   if (msg.type == ProxySetupMsg::UCCL_ACCEPT) {
 		DCHECK(false) << "unimplemented UCCL_ACCEPT: RSF is not supported";
-    if (!initialize_engine_by_dev(dev, true))
+    /*if (!initialize_engine_by_dev(dev, true))
 			ensure_p2p_listen_socket(dev);
     resp.status = 0;
     resp.accept.listen_port = get_p2p_listen_port(dev);
@@ -929,6 +929,7 @@ void RDMAEndpoint::handle_proxy_request(int proxy_fd) {
                               remote_ip, &remote_dev, &remote_gpuidx);
     }
     close(proxy_fd);
+		*/
     return;
   }
 
@@ -945,7 +946,6 @@ void RDMAEndpoint::handle_proxy_request(int proxy_fd) {
 		TopoPeerID proxy_peer_id = topology_db_->getLocalPeerID(msg.connect.local_gpuidx);
 		TopologyPeer proxy_peer = topology_db_->getTopologyPeer(proxy_peer_id);
 
-		constexpr size_t kProxyBufferSz = 1 << 22;
 		// Make mapping between ConnID and ProxyFlowID (unique per neighbour)
 		ProxyFlowID proxy_flow_id = get_next_proxy_flow_id();
 		
@@ -959,37 +959,41 @@ void RDMAEndpoint::handle_proxy_request(int proxy_fd) {
 
 		std::shared_ptr<ProxyFlowContext> ctx = std::make_shared<ProxyFlowContext>();
 		ctx->conn_id = conn_id;
+
 		GPU_RT_CHECK(gpuStreamCreate(&ctx->stream));
+		GPU_RT_CHECK(gpuSetDevice(msg.connect.local_gpuidx));
 
 		void *data;
-		GPU_RT_CHECK(gpuSetDevice(msg.connect.local_gpuidx));
-		GPU_RT_CHECK(gpuMallocAsync(&data, kProxyBufferSz, ctx->stream));
-		GPU_RT_CHECK(gpuMallocAsync(&ctx->buffer.state, sizeof(cuda::atomic<uint32_t>), ctx->stream));
-		GPU_RT_CHECK(gpuMallocAsync(&ctx->cmd, sizeof(ProxyCmd), ctx->stream));
+		GPU_RT_CHECK(gpuMallocAsync(&data, kProxyBufferSz * kProxyBufferCount, ctx->stream));
+		GPU_RT_CHECK(gpuMallocAsync(&ctx->buffers, sizeof(*ctx->buffers), ctx->stream));
+		GPU_RT_CHECK(gpuMallocAsync(&ctx->cmds, sizeof(*ctx->cmds), ctx->stream));
+		GPU_RT_CHECK(gpuMemsetAsync(&ctx->cmds, 0, sizeof(*ctx->cmds), ctx->stream));
 
-		GPU_RT_CHECK(gpuMemAdvise(data, kProxyBufferSz, cudaMemAdviseSetAccessedBy, sender_peer.gpu_idx));
-		GPU_RT_CHECK(gpuMemAdvise(proxy_state->doorbell_, sizeof(cuda::atomic<uint32_t>), cudaMemAdviseSetAccessedBy, sender_peer.gpu_idx));
-		GPU_RT_CHECK(gpuMemAdvise(ctx->buffer.state, sizeof(cuda::atomic<uint32_t>), cudaMemAdviseSetAccessedBy, sender_peer.gpu_idx));
+		for (int i = 0; i < kProxyBufferCount; i++) {
+			size_t offset = kProxyBufferSz * i;
+			char *data_chunk = (char *) data + offset;
+			int fd;
+			GPU_RT_CHECK(gpuMemGetHandleForAddressRange(&fd, data_chunk, kProxyBufferSz, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 1));
+			DCHECK(uccl_regmr_dmabuf(conn_id.dev, data_chunk, kProxyBufferSz, 0, 0, fd, &ctx->mhs[i]));
+			GPU_RT_CHECK(gpuMemcpyAsync(&ctx->buffers[i], &data_chunk, sizeof(data_chunk), cudaMemcpyDeviceToDevice, ctx->stream));
+			// TODO(andrei): add memavise
+		}
 		/* Should be fast enough */
 		GPU_RT_CHECK(gpuStreamSynchronize(ctx->stream));
-		int fd;
-		GPU_RT_CHECK(gpuMemGetHandleForAddressRange(&fd, data, kProxyBufferSz, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 1));
 
-		DCHECK(uccl_regmr_dmabuf(conn_id.dev, data, kProxyBufferSz, 0, 0, fd, &ctx->buffer.mh));
-		
 		{
 			std::lock_guard<std::mutex> lock(proxy_state->ctx_map_mu_);
 			proxy_state->proxy_flow_id_to_ctx_[proxy_flow_id] = ctx;
 		}
 
 		resp.status = 0;
-		resp.connect.desc = {
-			.buffer = ctx->buffer.mh->mr->addr,
-			.cmd = ctx->cmd,
-			.state = ctx->buffer.state,
+		resp.connect = {
+			.proxy_flow_id = proxy_flow_id,
 		};
-		resp.connect.doorbell = proxy_state->doorbell_;
-		resp.connect.proxy_flow_id = proxy_flow_id;
+
+		GPU_RT_CHECK(gpuIpcGetMemHandle(&resp.connect.buffers, data));
+		GPU_RT_CHECK(gpuIpcGetMemHandle(&resp.connect.cmds, ctx->cmds));
+
     DCHECK(send_message(proxy_fd, &resp, sizeof(resp)));
 
 		close(proxy_fd);
@@ -1338,9 +1342,11 @@ ConnID RDMAEndpoint::uccl_connect_proxy(int dev, int local_gpuidx,
   UCCL_LOG_EP << "Redirecting connection from " << remote_peer.peer_id
               << " to proxy " << proxy_peer.peer_id;
 
-	ProxyFlow *proxy_flow = new ProxyFlow(this, resp.connect.proxy_flow_id);
-	proxy_flow->desc_ = resp.connect.desc;
-	proxy_flow->doorbell_ = resp.connect.doorbell;
+	ProxyFlow *proxy_flow = new ProxyFlow(this, resp.connect.proxy_flow_id, local_gpuidx, proxy_peer.gpu_idx);
+	GPU_RT_CHECK(gpuIpcOpenMemHandle((void **)proxy_flow->buffers, resp.connect.buffers, cudaIpcMemLazyEnablePeerAccess));
+	GPU_RT_CHECK(gpuIpcOpenMemHandle((void **)proxy_flow->cmds, resp.connect.cmds, cudaIpcMemLazyEnablePeerAccess));
+	GPU_RT_CHECK(gpuMallocAsync((void **)&proxy_flow->cmds_local, sizeof(*proxy_flow->cmds_local), proxy_flow->stream_));
+	GPU_RT_CHECK(gpuMemset((void *)proxy_flow->cmds_local, 0, sizeof(*proxy_flow->cmds_local), proxy_flow->stream_));
 
 	ConnID connId = {
 		.proxy_flow = proxy_flow,
@@ -1348,10 +1354,6 @@ ConnID RDMAEndpoint::uccl_connect_proxy(int dev, int local_gpuidx,
 	};
 
 	return connId;
-}
-
-ProxyFlow::ProxyFlow(RDMAEndpoint *ep, ProxyFlowID proxy_flow_id) {
-	
 }
 
 ConnID RDMAEndpoint::uccl_connect(int dev, int local_gpuidx, int remote_dev,
@@ -1933,12 +1935,46 @@ int RDMAEndpoint::uccl_send_async(UcclFlow* flow, struct Mhandle* mhandle,
 int RDMAEndpoint::uccl_send_async(ProxyFlow* flow, struct Mhandle* mhandle,
                                   void const* data, size_t const size,
                                   struct ucclRequest* ureq) {
-	ureq->context = flow;
-	ureq->send_proxy.rid = flow->next_rid.fetch_add(1);
-	ureq->send_proxy.data = (void *)data;
-	ureq->send_proxy.size = size;
-	
+	// Look if there is space for the current request NCCL will call the send again if we return NULL
+	// in request, it might be better to also buffer the request here if we cannot immediatley process it
+	// this requires
+	int buffer_idx;
+	for (buffer_idx = 0; buffer_idx < kProxyBufferCount; buffer_idx++) {
+		ProxyBufferState desired = ProxyBufferState::EMPTY;
+		if (flow->buffer_states_[buffer_idx].compare_exchange_strong(desired, ProxyBufferState::WRITING)) {
+			break;
+		}
+	}
 
+	// Retry later
+	if (buffer_idx == kProxyBufferCount) return -1;
+
+	uint32_t req_idx = flow->next_rid.fetch_add(1);
+
+	ureq->type = reqTxProxy;
+	ureq->context = flow;
+	ureq->rc_or_flush_done = 0;
+	ureq->send_proxy.proxy_req_id = req_idx;
+	ureq->send_proxy.data = const_cast<void*>(data);
+	ureq->send_proxy.size = size;
+
+	ProxyCmd cmd = {
+		.len = size,
+		.proxy_rid = req_idx,
+		.doorbell = 1,
+	};
+
+	GPU_RT_CHECK(gpuEventCreate(&ureq->send_proxy.copy_done));
+
+	/* move cmds to local GPU memory, should be faster with a persistent kernel */
+	GPU_RT_CHECK(gpuMemcpyAsync(flow->cmds_local[buffer_idx], &cmd, sizeof(ProxyCmd), gpuMemcpyHostToDevice, flow->stream_));
+	/* copy data */
+	GPU_RT_CHECK(gpuMemcpyPeerAsync(flow->buffers[buffer_idx], flow->dest_gpu_, data, flow->src_gpu_, size, flow->stream_));
+	/* doorbell is last copied*/
+	GPU_RT_CHECK(gpuMemcpyPeerAsync((void *) flow->cmds[buffer_idx], flow->dest_gpu_, (void *)flow->cmds_local[buffer_idx], flow->src_gpu_, sizeof(ProxyCmd), flow->stream_));
+	GPU_RT_CHECK(gpuEventRecord(ureq->send_proxy.copy_done, flow->stream_));
+
+	return 0;
 }
 
 int RDMAEndpoint::uccl_write_async(UcclFlow* flow, Mhandle* local_mh, void* src,
@@ -2005,6 +2041,14 @@ bool RDMAEndpoint::uccl_poll_ureq_once(struct ucclRequest* ureq) {
 #ifdef __HIP_PLATFORM_AMD__
   if (ureq->type == ReqFlush) return true;
 #endif
+
+	// Proxy requests
+	if (ureq->type == ReqTxProxy) {
+		cudaError_t err = gpuEventQuery(ureq->send_proxy.copy_done);
+		if (err == cudaSuccess) {
+			return 0;
+		}
+	}
 
   bool ret;
   UcclFlow* flow = reinterpret_cast<UcclFlow*>(ureq->context);

@@ -162,7 +162,7 @@ struct RemoteRDMAContext {
   struct ibv_ah* dest_ah;
 };
 
-enum ReqType { ReqTx, ReqRx, ReqFlush, ReqTxRC, ReqRxRC, ReqRead, ReqWrite, reqTxProxy };
+enum ReqType { ReqTx, ReqRx, ReqFlush, ReqTxRC, ReqRxRC, ReqRead, ReqWrite, ReqTxProxy };
 
 /**
  * @brief ucclRequest is a handle provided by the user to post a request to UCCL
@@ -208,7 +208,9 @@ struct ucclRequest {
 		struct {
 			void *data;
 			size_t size;
-			int rid;
+			int proxy_req_id;
+			gpuEvent_t copy_done;
+			bool event_created;
 		} send_proxy;
   };
   uint64_t rtt_tsc;
