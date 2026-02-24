@@ -21,17 +21,19 @@ bool parse_ip(json const& v, uint32_t* out) {
 }
 }  // namespace
 
-void TopologyDb::appendPeer(ScaleUpID scaleup_id, uint32_t ip_addr, 
+void TopologyDb::appendPeer(ScaleUpID scaleup_id, uint16_t node_id, uint32_t ip_addr, 
 														uint16_t port, int gpu_idx,
                  						int dev, int rail) {
   TopologyPeer peer = {};
   peer.peer_id = static_cast<TopoPeerID>(topo_peers_.size());
   peer.scaleup_id = scaleup_id;
+	peer.node_id = node_id;
   peer.ip_addr = ip_addr;
   peer.port = port;
   peer.gpu_idx = gpu_idx;
   peer.dev = dev;
   peer.rail = rail;
+	peer.scaleup_local_id = scaleup_to_peers_[scaleup_id].size();
   topo_peers_.push_back(peer);
   scaleup_to_peers_[scaleup_id].push_back(peer.peer_id);
   ip_addr_to_peer_id_[ip_addr].push_back(peer.peer_id);
@@ -83,6 +85,7 @@ bool TopologyDb::loadFromFile(std::vector<uint32_t> const& local_ip_addrs,
 			return false;
 		}
 		ScaleUpID scaleup_id = static_cast<ScaleUpID>(su["id"].get<uint32_t>());
+		int node_id = 0;
 		for (auto const& node : su["nodes"]) {
 			if (!node.is_object() || !node.contains("ip") || !node.contains("port") ||
 					!node.contains("peers") || !node["peers"].is_array()) {
@@ -109,7 +112,7 @@ bool TopologyDb::loadFromFile(std::vector<uint32_t> const& local_ip_addrs,
 				auto it = local_gpu_to_dev.find(gpu_idx);
 				if (it != local_gpu_to_dev.end() && local_ips.count(ip_addr)) dev = it->second;
 
-				appendPeer(scaleup_id, ip_addr, port, gpu_idx, dev, rail);
+				appendPeer(scaleup_id, node_id, ip_addr, port, gpu_idx, dev, rail);
 			}
 			if (local_ips.count(ip_addr) ) {
 				DCHECK(!local_found) << "Found local ip twice in topology";
@@ -118,6 +121,7 @@ bool TopologyDb::loadFromFile(std::vector<uint32_t> const& local_ip_addrs,
 				local_port_ = port;
 				local_id_ = scaleup_id;
 			}
+			node_id += 1;
 		}
 	}
 

@@ -1,0 +1,32 @@
+{
+  "scale-up": [
+    {
+      "id": 1,
+      "nodes": [
+        {
+          "id": 0,
+          "ip": "__NODE0_IP__",
+          "port": __TOPO_PORT__,
+          "peers": [
+            {"gpu_idx": 0, "rail": 0},
+            {"gpu_idx": 1, "rail": 1}
+          ]
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "nodes": [
+        {
+          "id": 0,
+          "ip": "__NODE1_IP__",
+          "port": __TOPO_PORT__,
+          "peers": [
+            {"gpu_idx": 0, "rail": 0},
+            {"gpu_idx": 1, "rail": 1}
+          ]
+        }
+      ]
+    }
+  ]
+}

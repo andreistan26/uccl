@@ -517,9 +517,9 @@ ncclResult_t pluginIsend(void* sendComm, void* data, int size, int tag,
   struct ucclRequest* req = reinterpret_cast<struct ucclRequest*>(addr);
 	int ret;
 	if (conn_id.context == nullptr) {
-		ep->uccl_send_async((UcclFlow*)conn_id.context, mh, data, size, req);
-	} else {
 		ep->uccl_send_async(conn_id.proxy_flow, mh, data, size, req);
+	} else {
+		ep->uccl_send_async((UcclFlow*)conn_id.context, mh, data, size, req);
 	}
 
 	if (ret) {

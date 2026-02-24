@@ -8,6 +8,7 @@
 #include "util/util.h"
 #include "util_rdma.h"
 #include "util_timer.h"
+#include "ring.cuh"
 #include "topology.h"
 #include <glog/logging.h>
 #include <infiniband/verbs.h>
@@ -16,6 +17,7 @@
 #include <linux/tcp.h>
 #include <linux/udp.h>
 #include <condition_variable>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -962,49 +964,92 @@ struct PeerInfo {
 
 /* Resident in sender GPU memory */
 enum ProxyBufferState : uint32_t {
-	EMPTY, WRITING, FULL
+	EMPTY, WRITING, FULL, ACKED
 };
 
 struct ProxyCmd {
 	size_t len;
 	uint32_t proxy_rid;
-	uint32_t doorbell;
-	//cuda::atomic<uint32_t> doorbell;
+	ProxyFlowID proxy_flow_id;
 };
 
-/* Pointer for a ProxyBuffer, optimized without the additional pointer chase */
-struct ProxyBufferPtr {
-	void *buffer;
-	ProxyCmd *cmd;
+struct CompletionItem {
+	uint32_t buffer_idx;
+	uint32_t sender_local_id;
 };
 
-class ProxyFlow {
-public:
-	ProxyFlow(RDMAEndpoint *ep, ProxyFlowID proxy_flow_id, int src_gpu, int dest_gpu);
-private:
-	cuda::atomic<ProxyBufferState> buffer_states_[kProxyBufferCount];
-	char (*buffers)[kProxyBufferCount]; /* proxy GPU mem */
-	ProxyCmd (*cmds)[kProxyBufferCount]; /* proxy GPU mem */
-	ProxyCmd (*cmds_local)[kProxyBufferCount]; /* sender GPU mem */
-	std::atomic<uint16_t> next_rid{1};
-	ProxyFlowID proxy_flow_id_;
-	RDMAEndpoint *ep_;
-	gpuStream_t stream_;
-	int src_gpu_;
-	int dest_gpu_;
-	friend class RDMAEndpoint;
+struct ProxyWorkDesc {
+	ProxyCmd cmd;
+	uint32_t idx;
+	uint16_t sender_local_id;
 };
+
+// Control path of the work messages consists of 
+// Sender CPU									Proxy CPU
+//     | 											 	 ^|
+//     | 											 	 ||
+//     v 											 	 |v
+// Sender GPU --------------> Proxy GPU
+//            <--------------
+//
+// Each Proxy GPU will poll one D2D CmdQueue per Sender GPU
+
+
+template <SPSCDir Dir>
+using CmdQueue = SPSCRing<ProxyWorkDesc, Dir, 16>;
+
+template <SPSCDir Dir>
+using CompletionQueue = SPSCRing<CompletionItem, Dir, 16>;
 
 // Contains metadata for a proxy flow
 struct ProxyFlowContext {
-	char (*buffers)[kProxyBufferCount]; /* proxy GPU mem */
-	ProxyCmd (*cmds)[kProxyBufferCount]; /* proxy GPU mem */
-	//ProxyBufferState (*buffer_states)[kProxyBufferCount]; /* sender GPU mem */
-
-	Mhandle *mhs[kProxyBufferCount];
 	ConnID conn_id;
-	gpuStream_t stream;
+	TopoPeerID sender_topo_id;
 };
+
+class SenderState {
+public:
+	SenderState(RDMAEndpoint *ep, int gpu_idx);
+	~SenderState();
+	void start_kernel();
+	void stop_kernel();
+
+	struct ProxyChannelState {
+		std::atomic<bool> allocated_proxy {false};
+		cuda::atomic<ProxyBufferState>* buffer_states;
+		char *buffers[kProxyBufferCount]; /* proxy GPU mem */
+		CmdQueue<SPSCDir::D2D> *control_queue;
+	};
+
+	// TODO (andrei): replace with MPSC variant
+	Spin kernel_fifo_spin;
+	CmdQueue<SPSCDir::H2D> *kernel_fifo;
+	CmdQueue<SPSCDir::D2D> **sender_requests;
+	CompletionQueue<SPSCDir::D2D> **completions;
+	cuda::atomic<ProxyBufferState> **buffer_states;
+	cuda::atomic<bool> *kernel_shutdown;
+	gpuStream_t kernel_stream;
+	RDMAEndpoint *ep_;
+	int gpu_idx_;
+	std::array<ProxyChannelState, kMaxScaleUpSize> proxy_chan_states;
+};
+
+
+class ProxyFlow {
+public:
+	ProxyFlow(RDMAEndpoint *ep, ProxyFlowID proxy_flow_id, SenderState::ProxyChannelState &chan_state, TopologyPeer &src, TopologyPeer &dest);
+private:
+	std::atomic<uint16_t> next_rid{1};
+	ProxyFlowID proxy_flow_id_;
+	SenderState::ProxyChannelState &chan_state;
+	RDMAEndpoint *ep_;
+	gpuStream_t stream_;
+	TopologyPeer src_;
+	TopologyPeer dest_;
+	friend class RDMAEndpoint;
+	friend class SenderState;
+};
+
 
 /* Contains all the information for a proxy GPU */
 class ProxyState {
@@ -1013,10 +1058,29 @@ public:
 	~ProxyState();
 
 	void proxy_forward_fn();
+	void start_kernel();
+	void stop_kernel();
+	bool register_kernel_flow(ProxyFlowID proxy_flow_id,
+																ProxyCmd (*cmds)[kProxyBufferCount]);
 private:
+	bool pop_kernel_work(ProxyWorkDesc* item);
+	void allocate_sender_resources(const TopologyPeer &sender);
+	// TODO(andrei): Free buffers, only from the root so buffer[:][0]
+	char *buffers_[kMaxScaleUpSize][kProxyBufferCount];
+	struct Mhandle *mhs_[kMaxScaleUpSize][kProxyBufferCount];
+	gpuStream_t streams_[kMaxScaleUpSize];
+	
+	std::atomic<bool> registered_senders_[kMaxScaleUpSize];
+	CmdQueue<SPSCDir::D2D> **sender_requests_;
+	CompletionQueue<SPSCDir::H2D> *completion_fifo_;
+	CompletionQueue<SPSCDir::D2D> **completions;
+	cuda::atomic<bool> *kernel_shutdown_;
+	gpuStream_t kernel_stream_;
+
 	RDMAEndpoint *ep_;
 	int gpu_idx_;
-	//cuda::atomic<uint32_t> *doorbell_;
+	int dev_;
+	CmdQueue<SPSCDir::D2H> *pending_tx_works_;
 	std::unordered_map<ProxyFlowID, std::shared_ptr<ProxyFlowContext>> proxy_flow_id_to_ctx_;
 	std::mutex ctx_map_mu_;
 	std::atomic<uint32_t> proxy_shutdown_{0};
@@ -1025,16 +1089,10 @@ private:
 	friend class RDMAEndpoint;
 };
 
-/* not quite like the RDMAEndpoint but it represents a sender or receiver that
- * communicates through a proxy */
-class ProxyEndpoint {
-public:
-	ProxyEndpoint(RDMAEndpoint *ep);
-	~ProxyEndpoint();
-
-private:
-	RDMAEndpoint *ep_;
-	std::vector<ProxyFlow> flows_;
+// Make helper to import export
+union DevMemHandle {
+	void *ptr;
+	gpuIpcMemHandle_t ipc_handle;
 };
 
 struct ProxySetupMsg {
@@ -1055,6 +1113,7 @@ struct ProxySetupMsg {
       uint32_t remote_ip_addr;
       uint16_t remote_port;
 			TopoPeerID sender_topo_id;
+			DevMemHandle control_queue_handle;
     } connect;
 	};
 };
@@ -1068,8 +1127,8 @@ struct ProxySetupResp {
 		} accept;
 		struct {
 			ProxyFlowID proxy_flow_id;
-			gpuIpcMemHandle_t buffers;
-			gpuIpcMemHandle_t cmds;
+			DevMemHandle buffers;
+			DevMemHandle completion_queue_handle;
 		} connect;
 	};
 };
@@ -1094,6 +1153,9 @@ class RDMAEndpoint {
   // RDMA devices.
   int num_devices_;
 
+	// GPUs PCIe accesible
+	int num_gpus_;
+
   int num_engines_per_dev_;
   // Per-engine communication channel
   std::vector<Channel*> channel_vec_;
@@ -1113,8 +1175,13 @@ class RDMAEndpoint {
   SharedPool<PollCtx*, true>* ctx_pool_;
   uint8_t* ctx_pool_buf_;
 
+	// Used for testing
   std::vector<uint16_t> p2p_listen_ports_;
   std::vector<int> p2p_listen_fds_;
+
+	// Used for storing the proxy sockets
+  std::vector<uint16_t> proxy_listen_ports_;
+  std::vector<int> proxy_listen_fds_;
 
   std::mutex fd_vec_mu_;
   // Mapping from unique (within this engine) flow_id to the boostrap fd.
@@ -1130,6 +1197,7 @@ class RDMAEndpoint {
 
 	// Mapping from gpu_idx to ProxyState
 	std::vector<std::unique_ptr<ProxyState>> proxy_states_;
+	std::vector<std::shared_ptr<SenderState>> sender_states_;
 
   std::vector<std::vector<Spin>> flow_id_spin_;
   std::vector<std::vector<FlowID>> next_flow_id_;
@@ -1326,7 +1394,7 @@ class RDMAEndpoint {
                                                 bool is_send);
 
 	// Creates a boostrap socket for the device used when the proxy has to accept connetions
-  void ensure_p2p_listen_socket(int dev);
+  void ensure_proxy_listen_socket(int dev);
 
 	inline ProxyFlowID get_next_proxy_flow_id() {
 		return next_proxy_flow_id_.fetch_add(1);
@@ -1379,8 +1447,6 @@ class RDMAEndpoint {
   std::thread proxy_thread_;
   std::atomic<bool> proxy_shutdown_{false};
   std::mutex p2p_listen_mu_;
-
-	std::unique_ptr<ProxyEndpoint> proxy_ep_;
 
   void proxy_server_fn();
   void handle_proxy_request(int proxy_fd);

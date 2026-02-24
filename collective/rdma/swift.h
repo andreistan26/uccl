@@ -52,9 +52,9 @@ class SwiftCC {
   static constexpr double kFSRange = 5 * kBaseDelay;
   static constexpr double kFSMinCwnd = 32;   // in MTU-sized packets
   static constexpr double kFSMaxCwnd = 100;  // in MTU-sized packets
-  static constexpr double kFSAlpha = kFSRange / ((1.0 / std::sqrt(kFSMinCwnd)) -
-                                                 (1.0 / std::sqrt(kFSMaxCwnd)));
-  static constexpr double kFSBeta = -kFSAlpha / std::sqrt(kFSMaxCwnd);
+  static constexpr double kFSAlpha = 0;//kFSRange / ((1.0 / std::sqrt(kFSMinCwnd)) -
+                                     //            (1.0 / std::sqrt(kFSMaxCwnd)));
+  static constexpr double kFSBeta = 0;//-kFSAlpha / std::sqrt(kFSMaxCwnd);
 
   double rate_ = 0.0;  ///< The current sending rate
   size_t last_decrease_tsc_ = 0;

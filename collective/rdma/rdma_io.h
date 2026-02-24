@@ -206,13 +206,16 @@ struct ucclRequest {
       uint32_t acked_bytes;  // RC only.
     } send;
 		struct {
-			void *data;
-			size_t size;
-			int proxy_req_id;
 			gpuEvent_t copy_done;
-			bool event_created;
 		} send_proxy;
   };
+	struct {
+		uint32_t sender_local_id;
+		uint32_t proxy_local_id;
+		uint32_t buffer_idx;
+		uint32_t src_gpu; // can be fouund from sender_local_id but for convenience
+		uint32_t rid;
+	} proxy_state;
   uint64_t rtt_tsc;
 };
 

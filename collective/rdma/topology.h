@@ -15,6 +15,8 @@ using TopoPeerID = uint16_t;
 struct TopologyPeer {
 	TopoPeerID peer_id;
 	ScaleUpID scaleup_id;
+	uint16_t node_id; // unique per scaleup-id
+	uint16_t scaleup_local_id; // TODO(andrei): add the index in the scaleup domain
 	uint32_t ip_addr;
 	uint16_t port;
   int gpu_idx = -1;
@@ -48,7 +50,7 @@ public:
 	}
 
 private:
-	void appendPeer(ScaleUpID suid, uint32_t ip_addr,
+	void appendPeer(ScaleUpID suid, uint16_t node_id, uint32_t ip_addr,
 									uint16_t port, int gpu_idx,
 									int dev, int rail);
 
