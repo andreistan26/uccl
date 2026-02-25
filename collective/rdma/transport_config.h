@@ -216,9 +216,8 @@ static constexpr bool kTestConstantRate = false;
 static constexpr bool kTestLoss = false;
 static constexpr double kTestLossRate = 0.0;
 
-
 /// Proxy NVLink Forwarding
-constexpr size_t kProxyBufferSz = 1 << 22;
-constexpr size_t kProxyBufferCount = 1;
+constexpr size_t kProxyBufferSz = 1 << 23;
+constexpr size_t kProxyBufferCount = 32;
 constexpr size_t kMaxScaleUpSize = 8;
 constexpr size_t kProxyKernelMaxFlows = 128;

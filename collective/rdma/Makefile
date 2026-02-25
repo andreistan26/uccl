@@ -7,7 +7,7 @@ NVCC ?= $(CUDA_HOME)/bin/nvcc
 
 INC = -I./ -I$(CUDA_HOME)/include -I$(ABS_REPO_ROOT)/include -I$(ABS_REPO_ROOT)/thirdparty/json/include
 LIBS = -lglog -lgflags -lgtest -lz -lelf -libverbs -L /usr/local/cuda/lib64 -lcudart -lpthread -lcuda
-LIBS_SHARED = -lglog -lgflags -lgtest -lz -lelf -libverbs
+LIBS_SHARED = -lglog -lgflags -lgtest -lz -lelf -libverbs -lcuda
 # Added -MMD -MP for automatic dependency generation
 override CXXFLAGS += -O3 -g -std=c++17 -Wno-pointer-arith -Wno-interference-size -fPIC -DUSE_CUDA -MMD -MP
 NVCC_GENCODE ?= -gencode=arch=compute_80,code=sm_80 \

@@ -23,6 +23,8 @@ __global__ void proxy_polling_kernel(
 
 	// poll completion queue
 	if (lane == kCompletionPollerId) {
+		lock.store(false);
+
 		CompletionItem comp_item;
 		while (!shutdown.load(cuda::memory_order_acquire)) {
 			if (completion_work->pop(comp_item)) {
@@ -82,24 +84,24 @@ __global__ void sender_kernel(
 				sleep_time = sleep_time >= 1000u ? sleep_time : sleep_time * 2;
 				continue;
 			}
-			if (sender_requests[item.sender_local_id] != nullptr) {
+			if (sender_requests[item.proxy_local_id] != nullptr) {
 				printf("Sender kernel forwarded cmd item\n");
-				assert(sender_requests[item.sender_local_id]->push(item));
+				assert(sender_requests[item.proxy_local_id]->push(item));
 			}
 			// TODO(andrei): read completions[item.sender_local_id] and signal sender CPU
 			sleep_time = kStartExpBackoff;
 		}
 	}
 	while (!shutdown.load(cuda::memory_order_acquire)) {
-    for (uint32_t sender_idx = lane; sender_idx < kMaxScaleUpSize &&
-				sender_idx != kCompletionPollerId; sender_idx += 31u) {
-			auto* sender_cq = completions[sender_idx];
+    for (uint32_t proxy_idx = lane; proxy_idx < kMaxScaleUpSize &&
+				proxy_idx != kCompletionPollerId; proxy_idx += 31u) {
+			auto* sender_cq = completions[proxy_idx];
 			if (sender_cq == nullptr || !sender_cq->pop(comp_item)) {
 				// TODO(andrei): consume completion_work and route completion signal
 				sleep_time *= 2;
 			} else {
 				printf("Sender kernel got completion item signaling ACKED\n");
-				buffer_states[comp_item.buffer_idx]->store(ProxyBufferState::ACKED, cuda::memory_order_release);
+				buffer_states[proxy_idx][comp_item.buffer_idx].store(ProxyBufferState::ACKED, cuda::memory_order_release);
 				sleep_time = kStartExpBackoff;
 				continue;
 			}
@@ -130,12 +132,15 @@ void ProxyState::stop_kernel() {
 
 void SenderState::start_kernel() {
   if (kernel_stream != nullptr) return;
+	int current_gpu;
+  GPU_RT_CHECK(gpuGetDevice(&current_gpu));
   GPU_RT_CHECK(gpuSetDevice(gpu_idx_));
   kernel_shutdown->store(false, cuda::memory_order_release);
 	GPU_RT_CHECK(gpuStreamCreateWithFlags(&kernel_stream, gpuStreamNonBlocking));
   sender_kernel<<<1, 32, 0, kernel_stream>>>(
       kernel_fifo, sender_requests, completions, buffer_states, *kernel_shutdown);
-  GPU_RT_CHECK_ERRORS("sender_kernel launch");
+	GPU_RT_CHECK_ERRORS("sender_kernel launch");
+	GPU_RT_CHECK(gpuSetDevice(current_gpu));
 }
 
 void SenderState::stop_kernel() {

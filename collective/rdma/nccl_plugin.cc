@@ -503,7 +503,7 @@ ncclResult_t pluginIsend(void* sendComm, void* data, int size, int tag,
   auto conn_id = scomm->base.conn_id;
   struct Mhandle* mh = (struct Mhandle*)mhandle;
 
-	
+	UCCL_LOG_PLUGIN << "Called pluginIsend for flowId" << conn_id.flow_id;
 
   uint64_t addr;
   auto dev = scomm->base.dev;
@@ -517,9 +517,9 @@ ncclResult_t pluginIsend(void* sendComm, void* data, int size, int tag,
   struct ucclRequest* req = reinterpret_cast<struct ucclRequest*>(addr);
 	int ret;
 	if (conn_id.context == nullptr) {
-		ep->uccl_send_async(conn_id.proxy_flow, mh, data, size, req);
+		ret = ep->uccl_send_async(conn_id.proxy_flow, mh, data, size, req);
 	} else {
-		ep->uccl_send_async((UcclFlow*)conn_id.context, mh, data, size, req);
+		ret = ep->uccl_send_async((UcclFlow*)conn_id.context, mh, data, size, req);
 	}
 
 	if (ret) {
@@ -542,6 +542,8 @@ ncclResult_t pluginIrecv(void* recvComm, int n, void** data, int* sizes,
   struct ucclRecvComm* rcomm = (struct ucclRecvComm*)recvComm;
   auto conn_id = rcomm->base.conn_id;
   struct Mhandle** mhs = (struct Mhandle**)mhandles;
+
+	UCCL_LOG_PLUGIN << "Called pluginIrecv for flowId" << conn_id.flow_id;
 
   uint64_t addr;
   auto dev = rcomm->base.dev;
@@ -574,6 +576,8 @@ ncclResult_t pluginIflush(void* recvComm, int n, void** data, int* sizes,
   struct ucclRecvComm* rcomm = (struct ucclRecvComm*)recvComm;
   auto conn_id = rcomm->base.conn_id;
   struct Mhandle** mhs = (struct Mhandle**)mhandles;
+
+	UCCL_LOG_PLUGIN << "Called pluginIflush for flowId" << conn_id.flow_id;
 
   uint64_t addr;
   auto dev = rcomm->base.dev;

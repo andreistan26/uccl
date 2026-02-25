@@ -982,6 +982,7 @@ struct ProxyWorkDesc {
 	ProxyCmd cmd;
 	uint32_t idx;
 	uint16_t sender_local_id;
+	uint16_t proxy_local_id;
 };
 
 // Control path of the work messages consists of 
@@ -996,10 +997,10 @@ struct ProxyWorkDesc {
 
 
 template <SPSCDir Dir>
-using CmdQueue = SPSCRing<ProxyWorkDesc, Dir, 16>;
+using CmdQueue = SPSCRing<ProxyWorkDesc, Dir, kProxyBufferCount>;
 
 template <SPSCDir Dir>
-using CompletionQueue = SPSCRing<CompletionItem, Dir, 16>;
+using CompletionQueue = SPSCRing<CompletionItem, Dir, kProxyBufferCount>;
 
 // Contains metadata for a proxy flow
 struct ProxyFlowContext {
@@ -1015,7 +1016,8 @@ public:
 	void stop_kernel();
 
 	struct ProxyChannelState {
-		std::atomic<bool> allocated_proxy {false};
+		enum Phase { UNINITIALIZED, INITIALIZING, FINISHED };
+		std::atomic<Phase> allocated_proxy {UNINITIALIZED};
 		cuda::atomic<ProxyBufferState>* buffer_states;
 		char *buffers[kProxyBufferCount]; /* proxy GPU mem */
 		CmdQueue<SPSCDir::D2D> *control_queue;
@@ -1029,6 +1031,7 @@ public:
 	cuda::atomic<ProxyBufferState> **buffer_states;
 	cuda::atomic<bool> *kernel_shutdown;
 	gpuStream_t kernel_stream;
+	gpuStream_t alloc_stream;
 	RDMAEndpoint *ep_;
 	int gpu_idx_;
 	std::array<ProxyChannelState, kMaxScaleUpSize> proxy_chan_states;
@@ -1076,6 +1079,7 @@ private:
 	CompletionQueue<SPSCDir::D2D> **completions;
 	cuda::atomic<bool> *kernel_shutdown_;
 	gpuStream_t kernel_stream_;
+	gpuStream_t alloc_stream_;
 
 	RDMAEndpoint *ep_;
 	int gpu_idx_;
